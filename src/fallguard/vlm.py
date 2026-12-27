@@ -50,6 +50,11 @@ def _describe_scene_raw(image_path: Path, model: str | None = None, provider: st
     需要看到真正的失敗原因(被安全過濾 vs 網路錯誤 vs 其他),故直接呼叫這個函式、
     自己接例外，避免維護第二份供應商呼叫邏輯。
     """
+    from .config import settings
+
+    if settings.local_only:
+        raise RuntimeError("LOCAL_ONLY 已啟用，不讀取或傳送影像。")
+
     from langchain_core.messages import HumanMessage
 
     # 零參數呼叫時保持跟改動前完全一樣的呼叫方式(_build_model()),

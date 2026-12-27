@@ -55,6 +55,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--yes", action="store_true", help="明確允許 API 呼叫；未加時只印呼叫範圍")
     args = parser.parse_args()
+    if settings.local_only:
+        sys.exit("LOCAL_ONLY 已啟用，略過截圖比較。")
 
     events_dir = settings.events_dir
     images = sorted(events_dir.glob("*.jpg"))

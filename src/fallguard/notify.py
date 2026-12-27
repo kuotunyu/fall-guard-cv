@@ -1,14 +1,13 @@
 """Discord webhook 跌倒通報。
 
-multipart 送出 embed + 附圖(`SEND_IMAGE=false` 時只送文字);429 依回應 body 的
-`retry_after` 秒數等待後重送一次。**告警送達是安全關鍵**:任何無法重試的錯誤
-一律印出原因、回傳 False,不拋例外——呼叫端(detect.py 的 alert worker)靠這個
-回傳值記錄失敗,但主偵測迴圈不會被中斷。
+LOCAL_ONLY 或停用附圖時只送文字。每則通報至多重送一次。
+只記錄錯誤類型或 HTTP 狀態碼，避免網址、憑證與回應內容進入日誌。
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +18,7 @@ from .config import settings
 
 EMBED_COLOR_ALERT = 0xE74C3C  # 紅
 TIMEOUT_S = 10
+MAX_RETRY_DELAY_S = 10
 
 
 def _build_payload(description: str, escalation: bool, attach_image: bool) -> dict:
@@ -39,50 +39,66 @@ def send_fall_alert(
     escalation: bool = False,
     webhook_url: str | None = None,
 ) -> bool:
-    """送出跌倒通報。`image_path` 為 None 或 `SEND_IMAGE=false` 時只送文字 embed。"""
-    url = webhook_url or settings.discord_webhook_url
+    """送出跌倒通報。本機模式、關閉附圖或沒有影像時只送文字。"""
+    url = settings.discord_webhook_url if webhook_url is None else webhook_url
+    url = (url or "").strip()
     if not url:
         print("[notify] DISCORD_WEBHOOK_URL 未設定,略過送出(請至 .env 補上)")
         return False
 
-    attach = image_path is not None and settings.send_image and Path(image_path).exists()
-    payload = _build_payload(description, escalation, attach)
-    return _post_with_retry(url, payload, Path(image_path) if attach else None)
-
-
-def _post_with_retry(url: str, payload: dict, image_path: Path | None, max_retries: int = 1) -> bool:
-    for attempt in range(max_retries + 1):
-        fh = None
+    image = None
+    if not settings.local_only and settings.send_image and image_path is not None:
         try:
-            data = {"payload_json": json.dumps(payload)}
-            if image_path is not None:
-                fh = image_path.open("rb")
-                resp = requests.post(url, data=data, files={"files[0]": ("snapshot.jpg", fh, "image/jpeg")}, timeout=TIMEOUT_S)
+            path = Path(image_path)
+            if path.is_file():
+                image = path.read_bytes() or None
+        except (OSError, ValueError) as exc:
+            print(f"[notify] 附圖無法讀取，改送文字 ({type(exc).__name__})")
+    return _post_with_retry(url, description, escalation, image)
+
+
+def _retry_delay(response: requests.Response) -> float:
+    try:
+        delay = float(response.json().get("retry_after", 1.0))
+    except (AttributeError, ValueError, TypeError, OverflowError):
+        return 1.0
+    return delay if math.isfinite(delay) and delay >= 0 else 1.0
+
+
+def _post_with_retry(url: str, description: str, escalation: bool, image: bytes | None) -> bool:
+    for attempt in range(2):
+        payload = _build_payload(description, escalation, image is not None)
+        data = {"payload_json": json.dumps(payload)}
+        try:
+            if image is not None:
+                files = {"files[0]": ("snapshot.jpg", image, "image/jpeg")}
+                resp = requests.post(url, data=data, files=files, timeout=TIMEOUT_S)
             else:
                 resp = requests.post(url, data=data, timeout=TIMEOUT_S)
         except requests.exceptions.RequestException as exc:
-            # 傳輸層錯誤(連線逾時/DNS 失敗等)不重試(不像 429 是應用層可重試的錯誤),
-            # 直接印出原因、回傳 False,兌現檔頭 docstring「不拋例外」的承諾。
-            print(f"[notify] Discord 送出失敗:{type(exc).__name__} {exc}")
+            # 無法判斷是否已送達，避免重複通報。
+            print(f"[notify] Discord 送出失敗:{type(exc).__name__}")
             return False
-        finally:
-            if fh:
-                fh.close()
 
         if resp.status_code in (200, 204):
             return True
 
-        if resp.status_code == 429 and attempt < max_retries:
-            retry_after = 1.0
-            try:
-                retry_after = float(resp.json().get("retry_after", 1.0))
-            except Exception:  # noqa: BLE001
-                pass
+        if attempt == 0 and image is not None and resp.status_code in (400, 413):
+            print(f"[notify] 附圖通報遭拒 (HTTP {resp.status_code})，改送文字")
+            image = None
+            continue
+
+        if attempt == 0 and resp.status_code == 429:
+            retry_after = _retry_delay(resp)
+            if retry_after > MAX_RETRY_DELAY_S:
+                # 不提早重送，也不讓單一 worker 長時間擋住後續告警。
+                print("[notify] HTTP 429 等待時間過長，未重送")
+                return False
             print(f"[notify] 429 rate limited,{retry_after:.1f}s 後重送")
             time.sleep(retry_after)
             continue
 
-        print(f"[notify] Discord 送出失敗:HTTP {resp.status_code} {resp.text[:200]}")
+        print(f"[notify] Discord 送出失敗:HTTP {resp.status_code}")
         return False
 
     return False
