@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
 from langchain_core.messages import AIMessage
 
+import fallguard.config as config
 import fallguard.vlm as vlm
+
+
+@pytest.fixture(autouse=True)
+def _enable_mock_vlm(monkeypatch):
+    """本檔只測模型替身，避免讀到開發機 LOCAL_ONLY=true 而跳過替身。"""
+    monkeypatch.setattr(config, "settings", replace(config.settings, local_only=False))
 
 
 class _FakeModel:

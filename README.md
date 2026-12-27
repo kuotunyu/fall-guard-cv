@@ -21,7 +21,7 @@ flowchart LR
     D --> E[Five-state temporal FSM]
     E -->|confirmed event| F[Local event snapshot]
     F --> G{LOCAL_ONLY}
-    G -->|true| H[Local feature summary]
+    G -->|true| H[Text only]
     G -->|false| I[Configurable VLM]
     H --> J[Optional Discord alert]
     I --> J
@@ -124,7 +124,7 @@ uv run python scripts/make_splits.py
 ## 即時偵測
 
 ```powershell
-# 完全本機模式：不呼叫 VLM；Discord 僅能收到本機摘要
+# 影像留在本機。設定 webhook 時仍會發文字通知。
 $env:LOCAL_ONLY="true"
 uv run python -m fallguard.detect --source data/raw/urfd/fall-01-cam0.mp4
 
@@ -137,8 +137,11 @@ uv run python -m fallguard.detect --source 0 --benchmark
 ## 隱私設計
 
 - Pose 與時序判斷通常在本機執行。
-- 確認事件後，系統可能把影格送至所設定的 VLM 供應商；`LOCAL_ONLY=true` 可完全跳過 VLM。
-- `SEND_IMAGE=false` 可避免 Discord 附上影像，但若未啟用 `LOCAL_ONLY`，VLM 仍可能收到確認影格。
+- `LOCAL_ONLY=true` 優先於 `SEND_IMAGE`。首次與升級告警都不附圖，VLM 與截圖比較腳本也不會送出影像。
+- 系統環境變數優先於 `.env`。兩個開關請填 `true` 或 `false`，也接受 `1/0`、`yes/no`、`on/off`，無法辨識的值會在啟動時報錯。
+- 設定 webhook 時仍會送出文字通知。若連文字都不送，請留空 `DISCORD_WEBHOOK_URL`，並確認沒有用環境變數另行設定。
+- `SEND_IMAGE=false` 只關閉通知附圖。若未啟用 `LOCAL_ONLY`，即使沒有 webhook，仍會將確認影格送交 VLM 產生終端機顯示的描述。
+- 截圖無法儲存或讀取時改送文字。每則通知最多重送一次，附圖請求收到 HTTP 400 或 413 時改送文字，收到 429 時最多等待 10 秒，要求等待更久則停止。連線逾時時無法確認是否送達，因此不重送。
 - `events/` 的私人截圖、逐圖 VLM 描述、資料集與模型檔均被 Git 排除；公開 repository 只保留彙總證據。
 
 ## API 費用邊界

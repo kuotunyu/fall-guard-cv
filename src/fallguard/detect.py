@@ -124,19 +124,33 @@ def capture_loop(
                 next_t = time.monotonic()  # 已落後就重新起算基準,避免無止盡追趕延遲
 
 
-def save_snapshot(frame: np.ndarray, tag: str) -> Path:
-    EVENTS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    path = EVENTS_DIR / f"{ts}_{tag}.jpg"
-    cv2.imwrite(str(path), frame)
-    return path
+def save_snapshot(frame: np.ndarray, tag: str) -> Path | None:
+    try:
+        EVENTS_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = EVENTS_DIR / f"{ts}_{tag}.jpg"
+        if cv2.imwrite(str(path), frame):
+            return path
+        print(f"[detect] {tag} 截圖寫入失敗")
+    except (OSError, cv2.error) as exc:
+        print(f"[detect] {tag} 截圖寫入失敗 ({type(exc).__name__})")
+    return None
 
 
-def run_alert(confirm_path: Path, escalation: bool) -> None:
-    """Alert worker：VLM 描述（LOCAL_ONLY 時跳過）→ Discord 送出。"""
+def run_alert(confirm_path: Path | None, escalation: bool) -> None:
+    """在背景工作中記錄未預期錯誤，避免例外只留在無人讀取的 Future。"""
+    try:
+        _send_alert(confirm_path, escalation)
+    except Exception as exc:
+        print(f"[alert] 通報中斷 ({type(exc).__name__})")
+
+
+def _send_alert(confirm_path: Path | None, escalation: bool) -> None:
     from . import notify, vlm
 
-    if settings.local_only:
+    if confirm_path is None:
+        description = "(確認截圖無法儲存，已略過 VLM 描述與附圖)"
+    elif settings.local_only:
         description = "(LOCAL_ONLY 模式,已跳過雲端 VLM 描述,僅本機留存截圖)"
     else:
         print("[alert] 呼叫 VLM 描述現場...")
@@ -144,7 +158,8 @@ def run_alert(confirm_path: Path, escalation: bool) -> None:
         print(f"[alert] VLM 描述:{description}")
 
     print("[alert] 送出 Discord 通報...")
-    ok = notify.send_fall_alert(description, image_path=confirm_path, escalation=escalation)
+    image_path = None if settings.local_only else confirm_path
+    ok = notify.send_fall_alert(description, image_path=image_path, escalation=escalation)
     print(f"[alert] {'已送達' if ok else '送出失敗,詳見上方訊息'}")
 
 
@@ -395,7 +410,8 @@ def main() -> None:
                 confirm_path = save_snapshot(frame, "confirm")
                 if impact_frame is not None:
                     save_snapshot(impact_frame, "impact")
-                print(f"[detect] {'升級再告警' if new_alert.escalation else '確認跌倒'} @ t={t:.1f}s → {confirm_path.name}")
+                saved = confirm_path.name if confirm_path else "無截圖"
+                print(f"[detect] {'升級再告警' if new_alert.escalation else '確認跌倒'} @ t={t:.1f}s → {saved}")
                 alert_pool.submit(run_alert, confirm_path, new_alert.escalation)
 
             n_frames += 1
